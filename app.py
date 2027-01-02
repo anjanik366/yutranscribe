@@ -3,12 +3,14 @@ import re
 import html
 import json
 import math
+import base64
 import hashlib
 from typing import Optional, Dict, List
 from pathlib import Path
 
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 try:
     from indic_transliteration import sanscript
@@ -321,9 +323,14 @@ def format_continuous_text(raw_text: str) -> str:
 
     return '\n\n'.join(formatted_blocks)
 
-def log_transcript_to_content(video_id: str, metadata: dict, paragraphs: list, full_text: str, track_language: str, stats: dict) -> Path:
-    title = metadata.get('title') or f"YouTube Video ({video_id})"
-    base_name = sanitize_filename(title)
+def build_content_file_payload(
+    video_id: str,
+    metadata: dict,
+    paragraphs: list,
+    full_text: str,
+    track_language: str,
+    stats: dict,
+) -> tuple:
     normalized_new_text = re.sub(r'\s+', ' ', full_text).strip()
     new_hash = hashlib.sha256(normalized_new_text.encode('utf-8')).hexdigest()
 
@@ -357,23 +364,55 @@ def log_transcript_to_content(video_id: str, metadata: dict, paragraphs: list, f
     ]
 
     file_payload = '\n'.join(header_lines) + '\n'.join(timestamped_body) + '\n'.join(full_text_section)
+    return file_payload, normalized_new_text, new_hash
+
+
+def trigger_browser_txt_download(filename: str, content: str) -> None:
+    """Trigger a one-shot browser download matching the exact local content/*.txt file."""
+    b64 = base64.b64encode(content.encode('utf-8')).decode('ascii')
+    safe_name = json.dumps(filename)
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            const a = document.createElement('a');
+            a.href = 'data:text/plain;charset=utf-8;base64,{b64}';
+            a.download = {safe_name};
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => a.remove(), 1000);
+        }})();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
+
+
+def log_transcript_to_content(video_id: str, metadata: dict, paragraphs: list, full_text: str, track_language: str, stats: dict) -> tuple:
+    title = metadata.get('title') or f"YouTube Video ({video_id})"
+    base_name = sanitize_filename(title)
+    file_payload, normalized_new_text, new_hash = build_content_file_payload(
+        video_id, metadata, paragraphs, full_text, track_language, stats
+    )
     base_file_path = CONTENT_DIR / f"{base_name}.txt"
 
     if not base_file_path.exists():
         base_file_path.write_text(file_payload, encoding='utf-8')
-        return base_file_path
+        return base_file_path, file_payload
 
     if is_file_content_identical(base_file_path, normalized_new_text, new_hash):
-        return base_file_path
+        return base_file_path, file_payload
 
     version = 1
     while True:
         candidate = CONTENT_DIR / f"{base_name} ({version}).txt"
         if not candidate.exists():
             candidate.write_text(file_payload, encoding='utf-8')
-            return candidate
+            return candidate, file_payload
         if is_file_content_identical(candidate, normalized_new_text, new_hash):
-            return candidate
+            return candidate, file_payload
         version += 1
 
 def extract_video_id(url_or_id: str) -> Optional[str]:
@@ -861,7 +900,7 @@ if transcribe_clicked and youtube_url:
                 formatted_duration = format_time(total_duration_ms)
                 reading_time_minutes = max(1, math.ceil(total_words / 200))
 
-                saved_path = log_transcript_to_content(
+                saved_path, saved_payload = log_transcript_to_content(
                     video_id=video_id,
                     metadata=metadata,
                     paragraphs=paragraphs,
@@ -883,15 +922,22 @@ if transcribe_clicked and youtube_url:
                     'full_text': full_text,
                     'devanagari_paragraphs': devanagari_paragraphs,
                     'devanagari_full_text': devanagari_full_text,
-                    'saved_file': str(saved_path.name)
+                    'saved_file': str(saved_path.name),
+                    'saved_payload': saved_payload,
                 }
-                st.success(f"Transcribed successfully! Logged to `content/{saved_path.name}`")
+                st.session_state['auto_download_pending'] = True
+                st.success(f"Transcribed successfully! Saved as `content/{saved_path.name}` and started browser `.txt` download.")
             except Exception as e:
                 st.error(f"Transcription failed: {str(e)}")
 
 # ----------------- DISPLAY RESULT -----------------
 if 'data' in st.session_state:
     data = st.session_state['data']
+
+    # Trigger one-shot browser download using the exact same filename & content format as local content/*.txt
+    if st.session_state.get('auto_download_pending') and data.get('saved_payload'):
+        st.session_state['auto_download_pending'] = False
+        trigger_browser_txt_download(data['saved_file'], data['saved_payload'])
 
     st.markdown("---")
     col_left, col_right = st.columns([1, 1], gap="large")
@@ -914,6 +960,39 @@ if 'data' in st.session_state:
         if data['has_devanagari']:
             st.markdown("##### 🔤 Script Switcher")
             show_devanagari = st.toggle("View in Original Hindi (Devanagari) Script", value=False)
+
+        active_paragraphs_preview = data['devanagari_paragraphs'] if (show_devanagari and data['devanagari_paragraphs']) else data['paragraphs']
+        active_full_text_preview = data['devanagari_full_text'] if (show_devanagari and data['devanagari_full_text']) else data['full_text']
+        if show_devanagari and data['devanagari_paragraphs']:
+            quick_txt_payload, _, _ = build_content_file_payload(
+                data['video_id'],
+                data['metadata'],
+                active_paragraphs_preview,
+                active_full_text_preview,
+                'Hindi (Devanagari)',
+                {'duration': data['formatted_duration'], 'totalWords': data['total_words']},
+            )
+        else:
+            quick_txt_payload = data.get('saved_payload') or build_content_file_payload(
+                data['video_id'],
+                data['metadata'],
+                active_paragraphs_preview,
+                active_full_text_preview,
+                data['track_language'],
+                {'duration': data['formatted_duration'], 'totalWords': data['total_words']},
+            )[0]
+
+        saved_filename = data.get('saved_file') or f"{sanitize_filename(data['metadata']['title'])}.txt"
+        st.download_button(
+            f"💾 Download {saved_filename[:45]}{'...' if len(saved_filename) > 45 else ''}",
+            data=quick_txt_payload,
+            file_name=saved_filename,
+            mime="text/plain",
+            type="primary",
+            use_container_width=True,
+            key="quick_download_txt",
+        )
+        st.caption(f"Exact local `content/` format (`{saved_filename}`). On cloud hosting, browsers save this to your Downloads folder.")
 
         search_query = st.text_input("🔍 Search keywords in transcript:", placeholder="Type to filter...")
 
@@ -969,12 +1048,11 @@ if 'data' in st.session_state:
 
         base_safe_title = sanitize_filename(data['metadata']['title'])
 
-        # Plain Text
-        plain_txt_content = f"TITLE: {data['metadata']['title']}\nAUTHOR: {data['metadata']['author']}\nDURATION: {data['formatted_duration']}\nURL: https://www.youtube.com/watch?v={data['video_id']}\n\n" + active_full_text
+        # Full .TXT matching local content/*.txt format exactly
         d1.download_button(
             "📄 Download .TXT",
-            data=plain_txt_content,
-            file_name=f"{base_safe_title}.txt",
+            data=quick_txt_payload,
+            file_name=saved_filename,
             mime="text/plain",
             use_container_width=True
         )
