@@ -17,14 +17,58 @@ except ImportError:
 
 try:
     from youtube_transcript_api import YouTubeTranscriptApi
+    from youtube_transcript_api.proxies import GenericProxyConfig, WebshareProxyConfig
 except ImportError:
     YouTubeTranscriptApi = None
+    GenericProxyConfig = None
+    WebshareProxyConfig = None
 
 BASE_DIR = Path(__file__).resolve().parent
 CONTENT_DIR = BASE_DIR / "content"
 CONTENT_DIR.mkdir(parents=True, exist_ok=True)
 
-PROXY_URL = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or os.environ.get("PROXY_URL")
+
+def get_config_value(key: str) -> Optional[str]:
+    """Read config from environment variables first, falling back to Streamlit secrets."""
+    val = os.environ.get(key)
+    if val:
+        return val.strip()
+    try:
+        secret_val = st.secrets.get(key)
+        if secret_val is not None and str(secret_val).strip():
+            return str(secret_val).strip()
+    except Exception:
+        pass
+    return None
+
+
+PROXY_URL = (
+    get_config_value("HTTPS_PROXY")
+    or get_config_value("HTTP_PROXY")
+    or get_config_value("PROXY_URL")
+)
+WEBSHARE_PROXY_USERNAME = get_config_value("WEBSHARE_PROXY_USERNAME")
+WEBSHARE_PROXY_PASSWORD = get_config_value("WEBSHARE_PROXY_PASSWORD")
+SUPADATA_API_KEY = get_config_value("SUPADATA_API_KEY")
+PREFER_TRANSCRIPT_API = (get_config_value("PREFER_SUPADATA") or "").lower() in ("1", "true", "yes")
+
+
+def build_requests_proxies() -> Optional[Dict[str, str]]:
+    if not PROXY_URL:
+        return None
+    return {"http": PROXY_URL, "https": PROXY_URL}
+
+
+def build_yt_proxy_config():
+    """Build a proxy_config object for youtube-transcript-api>=1.0."""
+    if WEBSHARE_PROXY_USERNAME and WEBSHARE_PROXY_PASSWORD and WebshareProxyConfig:
+        return WebshareProxyConfig(
+            proxy_username=WEBSHARE_PROXY_USERNAME,
+            proxy_password=WEBSHARE_PROXY_PASSWORD,
+        )
+    if PROXY_URL and GenericProxyConfig:
+        return GenericProxyConfig(http_url=PROXY_URL, https_url=PROXY_URL)
+    return None
 
 # ============================================================================
 # Hinglish & Devanagari to English Script Converter
@@ -352,8 +396,7 @@ def extract_video_id(url_or_id: str) -> Optional[str]:
 def fetch_video_metadata(video_id: str) -> dict:
     try:
         url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
-        proxies = {'http': PROXY_URL, 'https': PROXY_URL} if PROXY_URL else None
-        resp = requests.get(url, timeout=6, proxies=proxies)
+        resp = requests.get(url, timeout=6, proxies=build_requests_proxies())
         if resp.ok:
             data = resp.json()
             return {
@@ -369,8 +412,60 @@ def fetch_video_metadata(video_id: str) -> dict:
         'thumbnailUrl': f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
     }
 
+def fetch_via_supadata(video_id: str, requested_lang: Optional[str], api_key: str) -> dict:
+    """Fetch transcript through Supadata API (cloud-safe, bypasses datacenter IP blocks)."""
+    params = {
+        'url': f'https://www.youtube.com/watch?v={video_id}',
+        'text': 'false',
+        'mode': 'auto',
+    }
+    if requested_lang and requested_lang != 'auto':
+        params['lang'] = requested_lang
+
+    resp = requests.get(
+        'https://api.supadata.ai/v1/transcript',
+        headers={'x-api-key': api_key},
+        params=params,
+        timeout=25,
+    )
+    if resp.status_code == 202:
+        raise Exception('Supadata queued transcript generation (HTTP 202). Please retry in a few seconds.')
+    if not resp.ok:
+        detail = ''
+        try:
+            body = resp.json()
+            detail = body.get('message') or body.get('error') or ''
+        except Exception:
+            detail = resp.text[:200]
+        raise Exception(f'Supadata API HTTP {resp.status_code}: {detail}'.strip())
+
+    data = resp.json()
+    raw_content = data.get('content')
+    if isinstance(raw_content, str):
+        items = [{'offset': 0, 'duration': 0, 'text': raw_content}]
+    elif isinstance(raw_content, list):
+        items = [
+            {
+                'offset': int(seg.get('offset', 0)),
+                'duration': int(seg.get('duration', 0)),
+                'text': html.unescape(str(seg.get('text', ''))).strip(),
+            }
+            for seg in raw_content
+            if str(seg.get('text', '')).strip()
+        ]
+    else:
+        items = []
+
+    if not items:
+        raise Exception('Supadata API returned an empty transcript.')
+
+    return {
+        'items': items,
+        'language': data.get('lang') or 'Original',
+    }
+
 def fetch_direct_caption_tracks(video_id: str, requested_lang: Optional[str]) -> dict:
-    proxies = {'http': PROXY_URL, 'https': PROXY_URL} if PROXY_URL else None
+    proxies = build_requests_proxies()
     caption_tracks = None
 
     try:
@@ -644,7 +739,15 @@ with st.sidebar:
         st.info("No saved transcripts yet. Transcribe a video to save logs automatically.")
 
     st.markdown("---")
-    st.caption("YouTranscribe Streamlit v2.0 • Ultra-fast InnerTube Extractor")
+    cloud_modes = []
+    if SUPADATA_API_KEY:
+        cloud_modes.append("Supadata API")
+    if WEBSHARE_PROXY_USERNAME and WEBSHARE_PROXY_PASSWORD:
+        cloud_modes.append("Webshare Proxy")
+    elif PROXY_URL:
+        cloud_modes.append("Custom Proxy")
+    mode_label = " + ".join(cloud_modes) if cloud_modes else "Direct (Local IP)"
+    st.caption(f"YouTranscribe Streamlit v2.1 • Engine: {mode_label}")
 
 # ----------------- MAIN INTERFACE -----------------
 st.markdown('<div class="main-header">🎙️ YouTranscribe</div>', unsafe_allow_html=True)
@@ -666,33 +769,60 @@ if transcribe_clicked and youtube_url:
     if not video_id:
         st.error("Invalid YouTube URL or Video ID. Please check the link and try again.")
     else:
-        with st.spinner("Fetching full-length transcript via InnerTube Gateway..."):
+        with st.spinner("Fetching full-length transcript..."):
             try:
                 metadata = fetch_video_metadata(video_id)
                 transcript_items = None
                 track_language = 'Original'
+                errors = []
 
-                # Strategy 1: Direct InnerTube Gateway
-                try:
+                def try_direct():
                     direct_result = fetch_direct_caption_tracks(video_id, selected_lang)
-                    transcript_items = direct_result['items']
-                    track_language = direct_result.get('language', 'Original')
-                except Exception as err_direct:
-                    if YouTubeTranscriptApi:
-                        try:
-                            yt = YouTubeTranscriptApi()
-                            if selected_lang and selected_lang != 'auto':
-                                raw_transcript = yt.fetch(video_id, languages=[selected_lang])
-                            else:
-                                raw_transcript = yt.fetch(video_id)
-                            transcript_items = [
-                                {'offset': int(s.start * 1000), 'duration': int(s.duration * 1000), 'text': s.text}
-                                for s in raw_transcript
-                            ]
-                        except Exception:
-                            raise Exception(str(err_direct))
+                    return direct_result['items'], direct_result.get('language', 'Original')
+
+                def try_yt_api():
+                    if not YouTubeTranscriptApi:
+                        raise Exception('youtube-transcript-api is not installed.')
+                    proxy_config = build_yt_proxy_config()
+                    yt = YouTubeTranscriptApi(proxy_config=proxy_config) if proxy_config else YouTubeTranscriptApi()
+                    if selected_lang and selected_lang != 'auto':
+                        raw_transcript = yt.fetch(video_id, languages=[selected_lang])
                     else:
-                        raise err_direct
+                        raw_transcript = yt.fetch(video_id)
+                    items = [
+                        {'offset': int(s.start * 1000), 'duration': int(s.duration * 1000), 'text': s.text}
+                        for s in raw_transcript
+                    ]
+                    return items, 'Original'
+
+                def try_supadata():
+                    if not SUPADATA_API_KEY:
+                        raise Exception('SUPADATA_API_KEY is not configured.')
+                    supadata_result = fetch_via_supadata(video_id, selected_lang, SUPADATA_API_KEY)
+                    return supadata_result['items'], supadata_result.get('language', 'Original')
+
+                # Order strategies: optionally prefer Supadata API on cloud hosts to avoid slow IP-block timeouts
+                strategies = []
+                if SUPADATA_API_KEY and PREFER_TRANSCRIPT_API:
+                    strategies.append(('Supadata API', try_supadata))
+                strategies.append(('InnerTube', try_direct))
+                if YouTubeTranscriptApi:
+                    strategies.append(('YouTubeTranscriptApi', try_yt_api))
+                if SUPADATA_API_KEY and not PREFER_TRANSCRIPT_API:
+                    strategies.append(('Supadata API', try_supadata))
+
+                for name, fn in strategies:
+                    try:
+                        items, lang = fn()
+                        if items:
+                            transcript_items = items
+                            track_language = lang
+                            break
+                    except Exception as strategy_err:
+                        errors.append(f"{name}: {strategy_err}")
+
+                if not transcript_items:
+                    raise Exception(" | ".join(errors) if errors else "Failed to fetch transcript.")
 
                 raw_joined = ' '.join(i['text'] for i in transcript_items)
                 has_devanagari = bool(re.search(r'[\u0900-\u097F]', raw_joined))

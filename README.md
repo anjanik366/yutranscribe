@@ -58,3 +58,33 @@ Simply double-click [`run.bat`](file:///d:/AI/transcribe/run.bat) (or run `strea
 `run.bat` allows you to choose:
 * **Option 1 (Default)**: Launch locally on **`http://localhost:8501`**.
 * **Option 2**: Launch locally and expose a secure public HTTPS tunnel to open on your phone or share with others.
+
+---
+
+## ☁️ Always-On Cloud Deployment (Bypassing YouTube IP Blocks)
+
+YouTube often blocks unauthenticated transcript requests from shared cloud datacenter IPs (Streamlit Community Cloud, Render, etc.). `app.py` reads configuration from **environment variables** or **Streamlit Secrets** and supports both a managed Transcript API and residential proxies across **all** extractors (`requests` + `YouTubeTranscriptApi`).
+
+### Option A: Streamlit Community Cloud
+1. Go to **https://share.streamlit.io** and connect `anjanik366/yutranscribe` (Main file path: `app.py`).
+2. Open **App Settings → Secrets** and add **either** (or both):
+   ```toml
+   # Recommended: Supadata Transcript API (bypasses YouTube IP blocks)
+   SUPADATA_API_KEY = "your_supadata_api_key"
+   PREFER_SUPADATA = "true"
+
+   # Alternative: Residential Proxy
+   # PROXY_URL = "http://user:pass@host:port"
+
+   # Alternative: Webshare Residential Proxy
+   # WEBSHARE_PROXY_USERNAME = "your_username"
+   # WEBSHARE_PROXY_PASSWORD = "your_password"
+   ```
+3. Reboot the app. Check the sidebar footer — it shows the active engine (e.g. `Supadata API`, `Webshare Proxy`, `Custom Proxy`, or `Direct (Local IP)`).
+
+### Option B: Render (using included `render.yaml`)
+1. Go to **https://dashboard.render.com → New → Blueprint** and select `anjanik366/yutranscribe`.
+2. Fill in `SUPADATA_API_KEY` (recommended) **or** your proxy credentials (`PROXY_URL` or `WEBSHARE_PROXY_USERNAME` + `WEBSHARE_PROXY_PASSWORD`).
+3. Deploy — Render runs `app.py` with `/_stcore/health` checks automatically.
+
+> See [`.streamlit/secrets.toml.example`](.streamlit/secrets.toml.example) for a template. Never commit `.streamlit/secrets.toml`.
